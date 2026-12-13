@@ -17,7 +17,10 @@ canvas{position:fixed;inset:0;width:100%;height:100%}
   padding:0 24px;text-align:center;pointer-events:none}
 .count{font-size:15px;color:var(--muted);min-height:1.4em}
 .timer{font-size:34px;line-height:1.1;font-variant-numeric:tabular-nums;visibility:hidden}
-.hint{font-size:19px;min-height:1.4em}
+.hint{display:grid;font-size:19px;min-height:1.4em}
+.hint span{grid-area:1/1;opacity:0;transition:opacity .8s ease-in-out}
+.hint span.on{opacity:1}
+@media (prefers-reduced-motion:reduce){.hint span{transition:none}}
 </style>
 </head>
 <body>
@@ -25,7 +28,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%}
 <div class="top">
   <div class="count" id="count"></div>
   <div class="timer" id="timer">1:00</div>
-  <div class="hint" id="hint"></div>
+  <div class="hint" id="hint"><span></span><span></span></div>
 </div>
 
 <script>
@@ -48,9 +51,9 @@ const haptic = {
     if (MODE === 'tg') { try { tg.HapticFeedback.notificationOccurred('success'); } catch (e) {} }
     else if (MODE === 'web') navigator.vibrate([20, 50, 20]);
   },
-  warn() {
-    if (MODE === 'tg') { try { tg.HapticFeedback.notificationOccurred('warning'); } catch (e) {} }
-    else if (MODE === 'web') navigator.vibrate(40);
+  gentle() { // одно мягкое касание
+    if (MODE === 'tg') { try { tg.HapticFeedback.impactOccurred('soft'); } catch (e) {} }
+    else if (MODE === 'web') navigator.vibrate(10);
   }
 };
 
@@ -144,7 +147,18 @@ function drawRings() {
 }
 
 // ---------- Подсказки и таймер ----------
-function setHint(t) { hintEl.textContent = t; }
+const hintSpans = [...hintEl.children];
+let hintIdx = 0, hintText = '';
+function setHint(t) { // новый текст появляется одновременно с исчезновением старого
+  if (t === hintText) return;
+  hintText = t;
+  const prev = hintSpans[hintIdx];
+  hintIdx = 1 - hintIdx;
+  const next = hintSpans[hintIdx];
+  next.textContent = t;
+  next.classList.add('on');
+  prev.classList.remove('on');
+}
 function defaultHint() {
   setHint(MODE === 'none' ? 'Положи палец на круг и дыши. Вибрации здесь нет: открой в Telegram.'
                           : 'Положи палец на круг и дыши');
@@ -167,8 +181,8 @@ function cancel() {
   hold = null;
   settle = { t0: performance.now(), from: lastK };
   showTimer(false);
-  haptic.warn();
-  setHint('Слишком рано. Попробуй ещё раз.');
+  haptic.gentle();
+  setHint('Не торопись, попробуй ещё раз.');
   hintTimer = setTimeout(defaultHint, 2500);
 }
 function complete() {
