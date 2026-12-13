@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Один вдох</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{--bg:#dde2d5;--ink:#2d4636;--accent:#1b8f9a;--muted:#6f7d70}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);
+  font-family:"Iowan Old Style",Georgia,serif;overflow:hidden;overscroll-behavior:none;
+  touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{position:fixed;inset:0;width:100%;height:100%}
+.top{position:fixed;left:0;right:0;top:max(28px,env(safe-area-inset-top));
+  display:flex;flex-direction:column;align-items:center;gap:6px;
+  padding:0 24px;text-align:center;pointer-events:none}
+.count{font-size:15px;color:var(--muted);min-height:1.4em}
+.timer{font-size:34px;line-height:1.1;font-variant-numeric:tabular-nums;visibility:hidden}
+.hint{display:grid;font-size:19px;min-height:1.4em}
+.hint span{grid-area:1/1;opacity:0;transition:opacity .8s ease-in-out}
+.hint span.on{opacity:1}
+@media (prefers-reduced-motion:reduce){.hint span{transition:none}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="top">
+  <div class="count" id="count"></div>
+  <div class="timer" id="timer">1:00</div>
+  <div class="hint" id="hint"><span></span><span></span></div>
+</div>
+
+<script>
+// ---------- Telegram ----------
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) {
+  tg.ready(); tg.expand();
+  try { tg.setHeaderColor('#dde2d5'); tg.setBackgroundColor('#dde2d5'); } catch (e) {}
+  try { tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch (e) {}
+}
+// Вне Telegram SDK создаёт «пустой» tg без вибрации, поэтому проверяем initData и версию.
+const inTelegram = !!(tg && tg.initData && tg.isVersionAtLeast && tg.isVersionAtLeast('6.1'));
+const MODE = inTelegram ? 'tg' : (navigator.vibrate ? 'web' : 'none');
+const haptic = {
+  pulse(style) { // style: 'light' | 'soft'
+    if (MODE === 'tg') { try { tg.HapticFeedback.impactOccurred(style); } catch (e) {} }
+    else if (MODE === 'web') navigator.vibrate(style === 'light' ? 15 : 8);
+  },
+  ok() {
+    if (MODE === 'tg') { try { tg.HapticFeedback.notificationOccurred('success'); } catch (e) {} }
+    else if (MODE === 'web') navigator.vibrate([20, 50, 20]);
+  },
+  gentle() { // одно мягкое касание
+    if (MODE === 'tg') { try { tg.HapticFeedback.impactOccurred('soft'); } catch (e) {} }
+    else if (MODE === 'web') navigator.vibrate(10);
+  }
+};
+
+// ---------- Хранилище ----------
+// Храним номера дней (дни от 1970 по местному времени): компактно,
+// влезает в лимит CloudStorage (4096 символов) примерно на 600+ колец.
+const KEY = 'rings';
+const store = {
+  load() {
+    return new Promise(res => {
+      const local = () => {
+        try { res(JSON.parse(localStorage.getItem(KEY) || '[]')); } catch (e) { res([]); }
+      };
+      if (tg && tg.CloudStorage && tg.CloudStorage.getItem) {
+        tg.CloudStorage.getItem(KEY, (err, v) => {
+          if (err || !v) return local();
+          try { res(JSON.parse(v)); } catch (e) { local(); }
+        });
+      } else local();
+    });
+  },
+  save(list) {
+    const s = JSON.stringify(list);
+    try { localStorage.setItem(KEY, s); } catch (e) {}
+    try { tg && tg.CloudStorage && tg.CloudStorage.setItem(KEY, s); } catch (e) {}
+  }
+};
+const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60000) / 864e5);
+
+// ---------- Рисование ----------
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const hintEl = document.getElementById('hint'), countEl = document.getElementById('count'),
+      timerEl = document.getElementById('timer');
+const layer = document.createElement('canvas');
+const INK = '#2d4636';      // кольца
+const ACCENT = '#1b8f9a';   // дышащий круг (бирюзовый)
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const PHASES = 15;          // 8 вдохов + 7 выдохов, чередуются: вдох, выдох, ..., вдох
+const DUR = 60000;          // весь цикл, 1 минута (≈4 с на фазу)
+const IDLE = 8000;          // период «дыхания» в покое
+const SETTLE = 1200;        // плавное возвращение круга после жеста
+
+let W, H, dpr, cx, cy, r0, sp, amp, rings = [], hold = null, lastPhase = null,
+    nextPulse = 0, hintTimer, lastLeft = -1, lastK = 0, settle = null, idleT0 = 0;
+
+function rand(seed) { // mulberry32
+  let a = seed >>> 0;
+  return () => {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+function layout() {
+  dpr = window.devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  cv.width = layer.width = W * dpr; cv.height = layer.height = H * dpr;
+  cx = W / 2; cy = H / 2;
+  const m = Math.min(W, H);
+  r0 = m * 0.14; amp = m * 0.12;
+  const maxR = m * 0.36;
+  sp = Math.min(6, Math.max(1.2, (maxR - r0) / Math.max(rings.length, 1)));
+  drawRings();
+}
+
+function drawRings() {
+  const g = layer.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.strokeStyle = INK;
+  rings.forEach((d, i) => {
+    const r = rand(d * 1000 + i), R = r0 + i * sp;
+    const p1 = r() * 6.28, p2 = r() * 6.28, a1 = sp * 0.25 * (0.3 + r()), a2 = sp * 0.15 * r();
+    g.beginPath();
+    for (let k = 0; k <= 120; k++) {
+      const a = k / 120 * Math.PI * 2;
+      const rr = R + Math.sin(a * 2 + p1) * a1 + Math.sin(a * 5 + p2) * a2;
+      const x = cx + Math.cos(a) * rr, y = cy + Math.sin(a) * rr;
+      k ? g.lineTo(x, y) : g.moveTo(x, y);
+    }
+    g.closePath();
+    g.lineWidth = 0.8 + r() * 1.6;
+    g.globalAlpha = 0.45 + r() * 0.5;
+    g.stroke();
+  });
+  g.globalAlpha = 1;
+  countEl.textContent = rings.length ? 'Колец: ' + rings.length : '';
+}
+
+// ---------- Подсказки и таймер ----------
+const hintSpans = [...hintEl.children];
+let hintIdx = 0, hintText = '';
+function setHint(t) { // новый текст появляется одновременно с исчезновением старого
+  if (t === hintText) return;
+  hintText = t;
+  const prev = hintSpans[hintIdx];
+  hintIdx = 1 - hintIdx;
+  const next = hintSpans[hintIdx];
+  next.textContent = t;
+  next.classList.add('on');
+  prev.classList.remove('on');
+}
+function defaultHint() {
+  setHint(MODE === 'none' ? 'Положи палец на круг и дыши. Вибрации здесь нет: открой в Telegram.'
+                          : 'Положи палец на круг и дыши');
+}
+const fmt = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+function showTimer(on) { timerEl.style.visibility = on ? 'visible' : 'hidden'; }
+
+// ---------- Жест ----------
+function start() {
+  if (hold) return;
+  clearTimeout(hintTimer);
+  settle = null;
+  hold = { t0: performance.now() };
+  lastPhase = null; lastLeft = 60;
+  timerEl.textContent = fmt(60);
+  showTimer(true);
+}
+function cancel() {
+  if (!hold) return;
+  hold = null;
+  settle = { t0: performance.now(), from: lastK };
+  showTimer(false);
+  haptic.gentle();
+  setHint('Не торопись, попробуй ещё раз.');
+  hintTimer = setTimeout(defaultHint, 2500);
+}
+function complete() {
+  hold = null;
+  settle = { t0: performance.now(), from: 1 };
+  showTimer(false);
+  rings.push(today());
+  store.save(rings);
+  layout();
+  haptic.ok();
+  setHint('Кольцо добавлено.');
+  hintTimer = setTimeout(defaultHint, 2500);
+}
+addEventListener('pointerdown', start);
+addEventListener('pointerup', cancel);
+addEventListener('pointercancel', cancel);
+addEventListener('contextmenu', e => e.preventDefault());
+addEventListener('resize', layout);
+
+// ---------- Цикл ----------
+function frame(now) {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.drawImage(layer, 0, 0, W, H);
+
+  let k;
+  if (hold) {
+    const t = (now - hold.t0) / DUR;
+    if (t >= 1) { complete(); k = 1; }
+    else {
+      const x = t * PHASES, i = Math.min(Math.floor(x), PHASES - 1), p = x - i;
+      const inhale = i % 2 === 0;
+      const e = (1 - Math.cos(Math.PI * p)) / 2;
+      k = inhale ? e : 1 - e;
+
+      if (i !== lastPhase) {
+        lastPhase = i; nextPulse = now;
+        setHint(inhale ? 'Вдох' : 'Выдох');
+      }
+      // Вдох: чёткие лёгкие импульсы, ритм учащается (650 → 250 мс).
+      // Выдох: мягкие импульсы, ритм затихает (250 → 700 мс).
+      if (now >= nextPulse) {
+        haptic.pulse(inhale ? 'light' : 'soft');
+        nextPulse = now + (inhale ? 650 - 400 * p : 250 + 450 * p);
+      }
+      const left = Math.max(0, Math.ceil((DUR - (now - hold.t0)) / 1000));
+      if (left !== lastLeft) { lastLeft = left; timerEl.textContent = fmt(left); }
+    }
+  } else if (settle) {
+    const p = (now - settle.t0) / SETTLE;
+    if (p >= 1) { settle = null; idleT0 = now; k = 0; }
+    else k = settle.from * (1 - (1 - Math.cos(Math.PI * p)) / 2);
+  } else {
+    k = reduced ? 0 : 0.3 * (1 - Math.cos(2 * Math.PI * (((now - idleT0) % IDLE) / IDLE))) / 2;
+  }
+  lastK = k;
+
+  const R = r0 + rings.length * sp + amp * k;
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  ctx.fillStyle = ACCENT; ctx.globalAlpha = 0.12 + 0.28 * k; ctx.fill();
+  ctx.globalAlpha = 1; ctx.lineWidth = 2; ctx.strokeStyle = ACCENT; ctx.stroke();
+  requestAnimationFrame(frame);
+}
+
+store.load().then(list => {
+  rings = list.slice().sort((a, b) => a - b);
+  layout(); defaultHint();
+  idleT0 = performance.now();
+  requestAnimationFrame(frame);
+});
+</script>
+</body>
+</html>
