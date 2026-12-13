@@ -6,22 +6,27 @@
 <title>Один вдох</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
-:root{--bg:#dde2d5;--ink:#2d4636;--accent:#b5832e;--muted:#6f7d70}
+:root{--bg:#dde2d5;--ink:#2d4636;--accent:#1b8f9a;--muted:#6f7d70}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;margin:0;background:var(--bg);color:var(--ink);
   font-family:"Iowan Old Style",Georgia,serif;overflow:hidden;overscroll-behavior:none;
   touch-action:none;user-select:none;-webkit-user-select:none}
 canvas{position:fixed;inset:0;width:100%;height:100%}
-.count{position:fixed;left:0;right:0;top:max(28px,env(safe-area-inset-top));
-  text-align:center;font-size:15px;color:var(--muted);min-height:1.4em}
-.hint{position:fixed;left:0;right:0;bottom:max(48px,env(safe-area-inset-bottom));
-  text-align:center;font-size:19px;padding:0 24px;min-height:1.4em}
+.top{position:fixed;left:0;right:0;top:max(28px,env(safe-area-inset-top));
+  display:flex;flex-direction:column;align-items:center;gap:6px;
+  padding:0 24px;text-align:center;pointer-events:none}
+.count{font-size:15px;color:var(--muted);min-height:1.4em}
+.timer{font-size:34px;line-height:1.1;font-variant-numeric:tabular-nums;visibility:hidden}
+.hint{font-size:19px;min-height:1.4em}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div class="count" id="count"></div>
-<div class="hint" id="hint"></div>
+<div class="top">
+  <div class="count" id="count"></div>
+  <div class="timer" id="timer">1:00</div>
+  <div class="hint" id="hint"></div>
+</div>
 
 <script>
 // ---------- Telegram ----------
@@ -35,7 +40,6 @@ if (tg) {
 const inTelegram = !!(tg && tg.initData && tg.isVersionAtLeast && tg.isVersionAtLeast('6.1'));
 const MODE = inTelegram ? 'tg' : (navigator.vibrate ? 'web' : 'none');
 const haptic = {
-  tick() { try { tg.HapticFeedback.impactOccurred('light'); } catch (e) {} },
   pulse(style) { // style: 'light' | 'soft'
     if (MODE === 'tg') { try { tg.HapticFeedback.impactOccurred(style); } catch (e) {} }
     else if (MODE === 'web') navigator.vibrate(style === 'light' ? 15 : 8);
@@ -52,7 +56,7 @@ const haptic = {
 
 // ---------- Хранилище ----------
 // Храним номера дней (дни от 1970 по местному времени): компактно,
-// влезает в лимит CloudStorage (4096 символов) примерно на 600+ дней.
+// влезает в лимит CloudStorage (4096 символов) примерно на 600+ колец.
 const KEY = 'rings';
 const store = {
   load() {
@@ -78,13 +82,20 @@ const today = () => Math.floor((Date.now() - new Date().getTimezoneOffset() * 60
 
 // ---------- Рисование ----------
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
-const hintEl = document.getElementById('hint'), countEl = document.getElementById('count');
+const hintEl = document.getElementById('hint'), countEl = document.getElementById('count'),
+      timerEl = document.getElementById('timer');
 const layer = document.createElement('canvas');
-const INK = '#2d4636', ACCENT = '#b5832e';
+const INK = '#2d4636';      // кольца
+const ACCENT = '#1b8f9a';   // дышащий круг (бирюзовый)
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-const DUR = 8000; // один вдох + выдох
 
-let W, H, dpr, cx, cy, r0, sp, amp, rings = [], hold = null, lastPhase = null, nextPulse = 0, hintTimer;
+const PHASES = 15;          // 8 вдохов + 7 выдохов, чередуются: вдох, выдох, ..., вдох
+const DUR = 60000;          // весь цикл, 1 минута (≈4 с на фазу)
+const IDLE = 8000;          // период «дыхания» в покое
+const SETTLE = 1200;        // плавное возвращение круга после жеста
+
+let W, H, dpr, cx, cy, r0, sp, amp, rings = [], hold = null, lastPhase = null,
+    nextPulse = 0, hintTimer, lastLeft = -1, lastK = 0, settle = null, idleT0 = 0;
 
 function rand(seed) { // mulberry32
   let a = seed >>> 0;
@@ -132,28 +143,38 @@ function drawRings() {
   countEl.textContent = rings.length ? 'Колец: ' + rings.length : '';
 }
 
-// ---------- Подсказки ----------
+// ---------- Подсказки и таймер ----------
 function setHint(t) { hintEl.textContent = t; }
 function defaultHint() {
   setHint(MODE === 'none' ? 'Положи палец на круг и дыши. Вибрации здесь нет: открой в Telegram.'
                           : 'Положи палец на круг и дыши');
 }
+const fmt = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+function showTimer(on) { timerEl.style.visibility = on ? 'visible' : 'hidden'; }
 
 // ---------- Жест ----------
 function start() {
   if (hold) return;
   clearTimeout(hintTimer);
+  settle = null;
   hold = { t0: performance.now() };
-  lastPhase = null;
+  lastPhase = null; lastLeft = 60;
+  timerEl.textContent = fmt(60);
+  showTimer(true);
 }
 function cancel() {
   if (!hold) return;
-  hold = null; haptic.warn();
+  hold = null;
+  settle = { t0: performance.now(), from: lastK };
+  showTimer(false);
+  haptic.warn();
   setHint('Слишком рано. Попробуй ещё раз.');
   hintTimer = setTimeout(defaultHint, 2500);
 }
 function complete() {
   hold = null;
+  settle = { t0: performance.now(), from: 1 };
+  showTimer(false);
   rings.push(today());
   store.save(rings);
   layout();
@@ -176,25 +197,34 @@ function frame(now) {
   let k;
   if (hold) {
     const t = (now - hold.t0) / DUR;
-    if (t >= 1) { complete(); k = 0; }
+    if (t >= 1) { complete(); k = 1; }
     else {
-      k = (1 - Math.cos(2 * Math.PI * t)) / 2;
-      const phase = t < 0.5 ? 'in' : 'out';
-      if (phase !== lastPhase) {
-        lastPhase = phase; nextPulse = now;
-        setHint(phase === 'in' ? 'Вдох' : 'Выдох');
+      const x = t * PHASES, i = Math.min(Math.floor(x), PHASES - 1), p = x - i;
+      const inhale = i % 2 === 0;
+      const e = (1 - Math.cos(Math.PI * p)) / 2;
+      k = inhale ? e : 1 - e;
+
+      if (i !== lastPhase) {
+        lastPhase = i; nextPulse = now;
+        setHint(inhale ? 'Вдох' : 'Выдох');
       }
       // Вдох: чёткие лёгкие импульсы, ритм учащается (650 → 250 мс).
       // Выдох: мягкие импульсы, ритм затихает (250 → 700 мс).
       if (now >= nextPulse) {
-        const p = phase === 'in' ? t * 2 : (t - 0.5) * 2;
-        haptic.pulse(phase === 'in' ? 'light' : 'soft');
-        nextPulse = now + (phase === 'in' ? 650 - 400 * p : 250 + 450 * p);
+        haptic.pulse(inhale ? 'light' : 'soft');
+        nextPulse = now + (inhale ? 650 - 400 * p : 250 + 450 * p);
       }
+      const left = Math.max(0, Math.ceil((DUR - (now - hold.t0)) / 1000));
+      if (left !== lastLeft) { lastLeft = left; timerEl.textContent = fmt(left); }
     }
+  } else if (settle) {
+    const p = (now - settle.t0) / SETTLE;
+    if (p >= 1) { settle = null; idleT0 = now; k = 0; }
+    else k = settle.from * (1 - (1 - Math.cos(Math.PI * p)) / 2);
   } else {
-    k = reduced ? 0 : 0.3 * (1 - Math.cos(2 * Math.PI * (now % DUR) / DUR)) / 2;
+    k = reduced ? 0 : 0.3 * (1 - Math.cos(2 * Math.PI * (((now - idleT0) % IDLE) / IDLE))) / 2;
   }
+  lastK = k;
 
   const R = r0 + rings.length * sp + amp * k;
   ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2);
@@ -206,6 +236,7 @@ function frame(now) {
 store.load().then(list => {
   rings = list.slice().sort((a, b) => a - b);
   layout(); defaultHint();
+  idleT0 = performance.now();
   requestAnimationFrame(frame);
 });
 </script>
